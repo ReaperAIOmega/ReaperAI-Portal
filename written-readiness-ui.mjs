@@ -1,4 +1,5 @@
-import { acceptAgreement, acceptOffer, loadOffer, offerExpired } from './written-readiness-client.mjs';
+import { acceptAgreement, acceptOffer, loadOffer, offerExpired, loadCheckoutReference,
+  sandboxCheckoutAvailable, startSandboxCheckout } from './written-readiness-client.mjs';
 
 const ready = window.reaperAuth
   ? Promise.resolve(window.reaperAuth)
@@ -43,7 +44,29 @@ async function render({ supabase }) {
   for (const a of (agreements ?? []).filter((row) => offerCases.has(row.case_id))) {
     const box = el('article', null, { className: 'card' });
     box.append(el('h2', a.title), el('pre', a.body_snapshot, { className: 'agreement-text' }));
-    if (a.status === 'accepted') box.append(el('p', `Signed ${new Date(a.accepted_at).toLocaleString()}.`));
+    if (a.status === 'accepted') {
+      box.append(el('p', `Signed ${new Date(a.accepted_at).toLocaleString()}.`));
+      if (sandboxCheckoutAvailable(supabase, window.location.origin)) {
+        for (const quote of (quotes ?? []).filter((q) => q.case_id === a.case_id && q.status === 'accepted')) {
+          let ref;
+          try { ref = await loadCheckoutReference(supabase, quote.id); }
+          catch { box.append(el('p', 'Test checkout could not be confirmed. Reload to check again.')); continue; }
+          if (!ref || ref.agreement_id !== a.id || ref.agreement_sha256 !== a.content_hash) continue;
+          const button = el('button', 'Continue to test checkout', { type: 'button' });
+          button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+              const receipt = await startSandboxCheckout(supabase, quote.id, a, window.location.origin);
+              window.location.assign(receipt.checkout_url);
+            } catch (e) {
+              window.alert(e.outcome === 'UNKNOWN' ? 'We could not confirm checkout. Reload before trying again.' : e.message);
+              // Reload re-reads canonical ownership and the original request; no automatic retry.
+            }
+          });
+          box.append(button);
+        }
+      }
+    }
     else {
       const name = el('input', null, { type: 'text', placeholder: 'Full legal name', autocomplete: 'name' });
       const consent = el('input', null, { type: 'checkbox' });

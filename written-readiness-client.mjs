@@ -3,6 +3,53 @@
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HEX64 = /^[a-f0-9]{64}$/;
 
+export function sandboxCheckoutAvailable(supabase, origin) {
+  return origin === 'http://127.0.0.1:4173'
+    && supabase?.supabaseUrl === 'https://qemjnekgcbuddayzhdtr.supabase.co';
+}
+
+export async function loadCheckoutReference(supabase, quoteId) {
+  if (!UUID.test(quoteId ?? '')) throw new Error('Quote identifier required');
+  const { data, error } = await supabase.rpc('read_written_readiness_checkout_reference', { p_quote_id: quoteId });
+  if (error) { if (error.code === '42501') return null; throw outcome(error, 'Checkout unavailable'); }
+  if (!data || data.quote_id !== quoteId || !UUID.test(data.payment_id ?? '')
+      || !UUID.test(data.agreement_id ?? '') || !HEX64.test(data.agreement_sha256 ?? '')
+      || data.livemode !== false || data.checkout_authorization_required !== true
+      || !((data.request_key === null && data.reservation_id === null)
+        || (UUID.test(data.request_key ?? '') && UUID.test(data.reservation_id ?? '')))) {
+    throw Object.assign(new Error('Checkout reference invalid'), { outcome: 'UNKNOWN' });
+  }
+  return data;
+}
+
+export async function startSandboxCheckout(supabase, quoteId, agreement, origin) {
+  if (!sandboxCheckoutAvailable(supabase, origin)) throw new Error('Test checkout unavailable');
+  if (!agreement || agreement.status !== 'accepted' || !UUID.test(agreement.id ?? '')
+      || typeof agreement.body_snapshot !== 'string'
+      || await sha256Hex(agreement.body_snapshot) !== agreement.content_hash) throw new Error('Exact signed agreement required');
+  const ref = await loadCheckoutReference(supabase, quoteId);
+  if (!ref || ref.agreement_id !== agreement.id || ref.agreement_sha256 !== agreement.content_hash) {
+    throw new Error('Exact signed agreement required');
+  }
+  // The canonical payment UUID is a stable first request key on every device, including after an unknown
+  // outcome before reservation. Previously reserved requests always recover their original server key.
+  const { data, error } = await supabase.functions.invoke('create-checkout-session', {
+    body: { payment_id: ref.payment_id, request_key: ref.request_key ?? ref.payment_id },
+  });
+  if (error) throw outcome(error, 'Checkout unavailable');
+  let url;
+  try { url = new URL(data?.checkout_url); } catch { /* rejected below */ }
+  if (!data || data.payment_id !== ref.payment_id || !UUID.test(data.operation_id ?? '')
+      || (ref.reservation_id !== null && data.operation_id !== ref.reservation_id)
+      || data.livemode !== false || !/^cs_test_[a-zA-Z0-9]+$/.test(data.session_id ?? '')
+      || !url || url.origin !== 'https://checkout.stripe.com' || url.username || url.password
+      || url.pathname !== '/c/pay/' + data.session_id || !Number.isFinite(Date.parse(data.expires_at))
+      || Date.parse(data.expires_at) <= Date.now()) {
+    throw Object.assign(new Error('Checkout result unconfirmed. Reload before retrying.'), { outcome: 'UNKNOWN' });
+  }
+  return data;
+}
+
 export async function sha256Hex(text) {
   const bytes = new TextEncoder().encode(text);
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
